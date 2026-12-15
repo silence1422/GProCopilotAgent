@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate release tag and version
+        env:
+          RELEASE_REF_TYPE: ${{ github.ref_type }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          VERSION_NAME="$(sed -n 's/^VERSION_NAME=//p' version.properties | tr -d '[:space:]')"
+          VERSION_CODE="$(sed -n 's/^VERSION_CODE=//p' version.properties | tr -d '[:space:]')"
+          if [ "$RELEASE_REF_TYPE" != tag ] || [ -z "$VERSION_NAME" ] || [ "$RELEASE_TAG" != "v$VERSION_NAME" ]; then
+            printf 'Release requires tag v%s; received %s %s\n' "$VERSION_NAME" "$RELEASE_REF_TYPE" "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          if ! [[ "$VERSION_CODE" =~ ^[0-9]+$ ]] || ! [[ "$VERSION_CODE" =~ [1-9] ]]; then
+            printf 'VERSION_CODE must be a positive integer\n' >&2
+            exit 1
+          fi
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "cmdline-tools;latest"
+      - name: Run Java unit tests
+        run: ./test.sh
+      - name: Test release credential preflight
+        run: bash test/release_scripts_test.sh
+      - name: Build and verify Release APK
+        env:
+          AGENT_KEYSTORE_P12_BASE64: ${{ secrets.AGENT_KEYSTORE_P12_BASE64 }}
+          AGENT_KEYSTORE_PASSWORD: ${{ secrets.AGENT_KEYSTORE_PASSWORD }}
+          AGENT_KEY_ALIAS: ${{ secrets.AGENT_KEY_ALIAS }}
+          GPRO_AGENT_SIGNING_DIR: ${{ runner.temp }}/gpro-agent-signing
+          GPRO_RELEASE_RUNTIME_DIR: .build/agent-runtime/release
+        run: ./Scripts/prepare_agent_release.sh --require-credentials
+      - name: Remove temporary signing material
+        if: always()
+        run: rm -rf "${RUNNER_TEMP}/gpro-agent-signing"
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            .build/agent-runtime/release/GProCopilotAgent.apk
+            .build/agent-runtime/release/agent_version.txt
+            .build/agent-runtime/release/GProCopilotAgent.apk.sha256

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "cmdline-tools;latest"
+      - name: Run Java unit tests
+        run: ./test.sh
+      - name: Test release credential preflight
+        run: bash test/release_scripts_test.sh
+      - name: Build and verify Debug APK
+        run: |
+          ./build.sh --variant debug
+          sed -n 's/^VERSION_CODE=//p' version.properties > build/debug/agent_version.txt
+          ./Scripts/verify_agent.sh debug build/debug

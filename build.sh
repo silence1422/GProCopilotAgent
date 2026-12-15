@@ -46,7 +46,7 @@ if ! command -v javac >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$ROOT/../.." && pwd)"
+REPO="$ROOT"
 
 # 按主流安装位置探测 Android SDK；环境变量优先，其次 Android Studio 默认与 Homebrew。
 detect_android_sdk() {
@@ -168,7 +168,8 @@ else
         echo "Release 构建失败：找不到口令文件：$PASS_FILE" >&2
         exit 1
     fi
-    PASS_PERM="$(stat -f '%Lp' "$PASS_FILE" 2>/dev/null || echo unknown)"
+    # BSD stat (macOS) and GNU stat (Linux) use different format flags.
+    PASS_PERM="$(stat -c '%a' "$PASS_FILE" 2>/dev/null || stat -f '%Lp' "$PASS_FILE" 2>/dev/null || printf 'unknown')"
     case "$PASS_PERM" in
         600|400) ;;
         *)
