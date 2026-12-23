@@ -48,7 +48,7 @@ public class AgentService extends Service {
 
     private static volatile AgentService instance;
 
-    private ServerSocket server;
+    private volatile ServerSocket server;
     private Thread acceptThread;
     private volatile boolean running;
     private Thread volumePollThread;
@@ -68,7 +68,10 @@ public class AgentService extends Service {
     private ContentObserver backlightObserver;
 
     private final AtomicLong eventSeq = new AtomicLong();
+    /** 串行化音频写入/读取与三字段状态更新，避免轮询与命令交错。 */
+    private final Object volumeStateLock = new Object();
     private volatile int lastVolume = -1;
+    private volatile int lastNonZeroVolume = -1;
     private volatile boolean lastMuted;
     private volatile boolean backlightRampActive;
     private volatile long lastAgentBacklightWriteAt;
@@ -115,6 +118,7 @@ public class AgentService extends Service {
         tvServiceJni = new TvServiceJni(tvServiceExecutor, mtkDaemon);
         currentBacklight = readBacklight();
         lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+        if (lastVolume > 0) lastNonZeroVolume = lastVolume;
         lastMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
         tokenStore = new TokenStore(getFilesDir());
         deviceIdentity = new DeviceIdentity(getFilesDir());
@@ -127,7 +131,10 @@ public class AgentService extends Service {
     /** 配对成功后由 PairingReceiver 调用：踢掉所有旧连接，强制用新 Token 重认证。 */
     static void invalidateSessions() {
         AgentService current = instance;
-        if (current != null) current.sessionRegistry.invalidateAll();
+        if (current != null) {
+            current.tokenStore.invalidateCache();
+            current.sessionRegistry.invalidateAll();
+        }
     }
 
     @Override
@@ -148,6 +155,14 @@ public class AgentService extends Service {
     @Override
     public void onDestroy() {
         running = false;
+        ServerSocket listener = server;
+        if (listener != null) {
+            try {
+                listener.close();
+            } catch (Exception ignored) {
+            }
+        }
+        server = null;
         rampGate.begin(() -> { backlightRampActive = false; });
         if (volumePollThread != null) volumePollThread.interrupt();
         if (backlightObserver != null) {
@@ -166,10 +181,6 @@ public class AgentService extends Service {
             daemon(mtkDaemon::shutdown, "mtk-daemon-shutdown").start();
         }
         tvServiceExecutor.shutdown();
-        try {
-            if (server != null) server.close();
-        } catch (Exception ignored) {
-        }
         super.onDestroy();
     }
 
@@ -193,12 +204,21 @@ public class AgentService extends Service {
         running = true;
         acceptThread = new Thread(() -> {
             try {
-                server = new ServerSocket();
-                server.setReuseAddress(true);
-                server.bind(new InetSocketAddress(PORT));
+                ServerSocket listener = new ServerSocket();
+                listener.setReuseAddress(true);
+                listener.bind(new InetSocketAddress(PORT));
+                server = listener;
+                if (!running) {
+                    try { listener.close(); } catch (Exception ignored) { }
+                    return;
+                }
                 Log.i(TAG, "listening on " + PORT);
                 while (running) {
-                    Socket socket = server.accept();
+                    Socket socket = listener.accept();
+                    if (!running) {
+                        try { socket.close(); } catch (Exception ignored) { }
+                        return;
+                    }
                     if (activeConnections.get() >= SessionRegistry.MAX_CONNECTIONS) {
                         try { socket.close(); } catch (Exception ignored) { }
                         continue;
@@ -225,7 +245,10 @@ public class AgentService extends Service {
                     }
                 }
             } catch (Exception e) {
-                Log.e(TAG, "server error: " + e, e);
+                if (running) {
+                    running = false;
+                    Log.e(TAG, "server error: " + e, e);
+                }
             }
         }, "agent-accept");
         acceptThread.start();
@@ -312,12 +335,24 @@ public class AgentService extends Service {
             while (running) {
                 try {
                     if (hasSubscribers("volume")) {
-                        int volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                        boolean muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
-                        if (volume != lastVolume || muted != lastMuted) {
-                            lastVolume = volume;
-                            lastMuted = muted;
-                            broadcastState("device", true, false);
+                        int changedVolume = -1;
+                        boolean changedMuted = false;
+                        boolean changed;
+                        synchronized (volumeStateLock) {
+                            int volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+                            boolean muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                            lastNonZeroVolume = UnmuteRestore.onPolledVolume(
+                                    volume, muted, lastNonZeroVolume);
+                            changed = volume != lastVolume || muted != lastMuted;
+                            if (changed) {
+                                lastVolume = volume;
+                                lastMuted = muted;
+                                changedVolume = volume;
+                                changedMuted = muted;
+                            }
+                        }
+                        if (changed) {
+                            broadcastState("device", true, false, changedVolume, changedMuted);
                         }
                     }
                     Thread.sleep(200);
@@ -348,6 +383,12 @@ public class AgentService extends Service {
     private void broadcastState(String source, boolean includeVolume, boolean includeBacklight) {
         int volume = includeVolume ? audio.getStreamVolume(AudioManager.STREAM_MUSIC) : -1;
         boolean muted = includeVolume && audio.isStreamMute(AudioManager.STREAM_MUSIC);
+        broadcastState(source, includeVolume, includeBacklight, volume, muted);
+    }
+
+    /** 使用调用方在锁内捕获的音量快照广播，网络 I/O 在锁外执行。 */
+    private void broadcastState(String source, boolean includeVolume, boolean includeBacklight,
+                                int volume, boolean muted) {
         int backlight = includeBacklight ? readBacklight() : -1;
         long seq = eventSeq.incrementAndGet();
         long ts = System.currentTimeMillis();
@@ -456,24 +497,58 @@ public class AgentService extends Service {
             case "state":
                 return state(req);
             case "volume.set": {
-                if (req.optBoolean("unmute", false)) {
-                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                int volumeSnapshot;
+                boolean mutedSnapshot;
+                synchronized (volumeStateLock) {
+                    if (req.optBoolean("unmute", false)) {
+                        audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                    }
+                    int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                    int value = Math.max(0, Math.min(max, req.getInt("value")));
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
+                    lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+                    lastNonZeroVolume = UnmuteRestore.afterExplicitVolumeSet(value, lastVolume);
+                    lastMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                    volumeSnapshot = lastVolume;
+                    mutedSnapshot = lastMuted;
                 }
-                int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-                int value = Math.max(0, Math.min(max, req.getInt("value")));
-                audio.setStreamVolume(AudioManager.STREAM_MUSIC, value, 0);
-                lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                lastMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
-                broadcastState("agent", true, false);
+                broadcastState("agent", true, false, volumeSnapshot, mutedSnapshot);
                 return state(null);
             }
             case "volume.mute": {
                 boolean muted = req.getBoolean("muted");
-                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
-                        muted ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE, 0);
-                lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                lastMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
-                broadcastState("agent", true, false);
+                int volumeSnapshot;
+                boolean mutedSnapshot;
+                synchronized (volumeStateLock) {
+                    if (muted) {
+                        int currentVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+                        boolean currentlyMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                        lastNonZeroVolume = UnmuteRestore.beforeMute(
+                                currentlyMuted, currentVolume, lastNonZeroVolume);
+                    }
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,
+                            muted ? AudioManager.ADJUST_MUTE : AudioManager.ADJUST_UNMUTE, 0);
+                    if (!muted) {
+                        // 固件/Android AudioManager 在解除静音后异步恢复音量：
+                        // 这里短轮询直到拿到真实音量，再在首包返回中带上恢复后的值。
+                        try {
+                            UnmuteRestore.awaitRestored(
+                                    () -> audio.getStreamVolume(AudioManager.STREAM_MUSIC),
+                                    () -> audio.isStreamMute(AudioManager.STREAM_MUSIC),
+                                    lastNonZeroVolume > 0,
+                                    Thread::sleep);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                    lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+                    lastMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                    lastNonZeroVolume = UnmuteRestore.onPolledVolume(
+                            lastVolume, lastMuted, lastNonZeroVolume);
+                    volumeSnapshot = lastVolume;
+                    mutedSnapshot = lastMuted;
+                }
+                broadcastState("agent", true, false, volumeSnapshot, mutedSnapshot);
                 return state(null);
             }
             case "backlight.set": {

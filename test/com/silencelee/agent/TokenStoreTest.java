@@ -15,6 +15,7 @@ public final class TokenStoreTest {
     public static void main(String[] args) throws Exception {
         unpaired();
         roundTrip();
+        invalidateCacheReloadsFromDisk();
         fileShapeAndPermissions();
         corruptFilesAreUnpaired();
         clearAndRejectBadToken();
@@ -41,6 +42,23 @@ public final class TokenStoreTest {
         TokenStore reopened = new TokenStore(dir);
         check("reopened matches", hex.equals(AgentAuth.hex(reopened.loadTokenBytes())));
         check("load returns copy", store.loadTokenBytes() != store.loadTokenBytes());
+    }
+
+    private static void invalidateCacheReloadsFromDisk() throws Exception {
+        File dir = tempDir();
+        TokenStore store = new TokenStore(dir);
+        String first = AgentAuth.hex(AgentAuth.randomBytes(32));
+        String second = AgentAuth.hex(AgentAuth.randomBytes(32));
+        store.saveToken(first);
+        check("loaded first", first.equals(AgentAuth.hex(store.loadTokenBytes())));
+
+        // 配对文件被另一个实例覆写后，旧实例缓存仍是旧 Token，直到显式失效。
+        new TokenStore(dir).saveToken(second);
+        check("cache keeps old until invalidated",
+                first.equals(AgentAuth.hex(store.loadTokenBytes())));
+        store.invalidateCache();
+        check("invalidated reloads new token",
+                second.equals(AgentAuth.hex(store.loadTokenBytes())));
     }
 
     private static void fileShapeAndPermissions() throws Exception {

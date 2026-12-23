@@ -32,6 +32,8 @@
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <!-- 厂商私有 STR 唤醒广播：待机唤醒后自愈拉起前台服务。 -->
+                <action android:name="mitv.action.STR_BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
 

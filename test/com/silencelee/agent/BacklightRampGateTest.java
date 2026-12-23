@@ -11,6 +11,7 @@ public final class BacklightRampGateTest {
         int old = gate.begin(() -> {});
         CountDownLatch insideWrite = new CountDownLatch(1);
         CountDownLatch releaseWrite = new CountDownLatch(1);
+        CountDownLatch replacementEntered = new CountDownLatch(1);
         CountDownLatch replacementDone = new CountDownLatch(1);
         Thread finishing = new Thread(() -> gate.runIfCurrent(old, () -> {
             insideWrite.countDown();
@@ -20,13 +21,27 @@ public final class BacklightRampGateTest {
         finishing.start();
         if (!insideWrite.await(1, TimeUnit.SECONDS)) throw new AssertionError("writer did not enter");
         Thread replacement = new Thread(() -> {
+            replacementEntered.countDown();
             gate.begin(() -> mirror.set(20));
             replacementDone.countDown();
         });
         replacement.start();
+        if (!replacementEntered.await(1, TimeUnit.SECONDS)) {
+            throw new AssertionError("replacement did not start");
+        }
         // An unguarded check/write lets the replacement finish here, before the
         // stale mirror write. A serialized gate defers it until the old write ends.
-        replacementDone.await(100, TimeUnit.MILLISECONDS);
+        long blockDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+        while (replacement.getState() != Thread.State.BLOCKED
+                && System.nanoTime() < blockDeadline) {
+            Thread.onSpinWait();
+        }
+        if (replacement.getState() != Thread.State.BLOCKED) {
+            throw new AssertionError("replacement did not block on gate: " + replacement.getState());
+        }
+        if (replacementDone.getCount() == 0) {
+            throw new AssertionError("replacement bypassed gate");
+        }
         releaseWrite.countDown();
         finishing.join(1000);
         replacement.join(1000);

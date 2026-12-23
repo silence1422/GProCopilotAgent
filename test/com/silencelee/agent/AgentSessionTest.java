@@ -8,6 +8,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * AgentSession 的协议状态机测试：握手成功/失败/未配对/超时/限流、
@@ -191,11 +193,12 @@ public final class AgentSessionTest {
 
     private static void concurrentEventsDoNotInterleave() throws Exception {
         Harness h = new Harness(TOKEN_HEX);
-        CountDownLatch released = new CountDownLatch(1);
-        java.util.concurrent.atomic.AtomicBoolean started = new java.util.concurrent.atomic.AtomicBoolean();
+        CountDownLatch go = new CountDownLatch(1);
+        CountDownLatch firstEvent = new CountDownLatch(1);
+        AtomicBoolean firstHandler = new AtomicBoolean(true);
         Runnable flood = () -> {
             try {
-                released.await();
+                go.await();
             } catch (InterruptedException e) {
                 return;
             }
@@ -213,32 +216,46 @@ public final class AgentSessionTest {
                 for (int i = 0; i < 60; i++) {
                     h.transport.feed("{\"t\":\"req\",\"id\":" + (100 + i) + ",\"cmd\":\"slow\",\"p\":{}}");
                 }
-            } else if (line.startsWith("{\"t\":\"res\"") && started.compareAndSet(false, true)) {
-                // 认证已完成，此刻起两个线程与请求响应并发写。
-                first.start();
-                second.start();
-                released.countDown();
+            } else if (line.startsWith("{\"t\":\"ev\"")) {
+                firstEvent.countDown();
             }
         };
         h.session = h.newSession((cmd, params, session) -> {
-            Thread.sleep(1);
+            if (firstHandler.compareAndSet(true, false)) {
+                // 启动事件洪峰并在首条事件发出后返回，保证两侧在写锁上真实并发。
+                go.countDown();
+                try {
+                    firstEvent.await(2, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
             return "{}";
         });
+        first.start();
+        second.start();
         h.session.run();
         first.join();
         second.join();
 
         int valid = 0;
         int invalid = 0;
+        int events = 0;
+        int responses = 0;
         synchronized (h.transport.output) {
             for (String line : h.transport.output) {
                 if (JsonFields.parseObject(line) == null) invalid++;
                 else valid++;
+                if (line.startsWith("{\"t\":\"ev\"")) events++;
+                if (line.startsWith("{\"t\":\"res\"")) responses++;
             }
         }
         check("every line is exactly one json object", invalid == 0);
         check("no frame lost", valid == h.transport.output.size());
-        check("all responses present", countContaining(h.transport.output, "\"t\":\"res\"") == 60);
+        check("all responses present", responses == 60);
+        check("all events present", events == 400);
+        check("frame count is auth frames plus responses and events",
+                h.transport.output.size() == 2 + responses + events);
     }
 
     private static void throttledPeerIsNotServed() throws Exception {
@@ -276,16 +293,6 @@ public final class AgentSessionTest {
     private static String authFrame(byte[] token, String nonceHex) {
         byte[] nonce = AgentAuth.unhex(nonceHex);
         return "{\"t\":\"auth\",\"proof\":\"" + AgentAuth.proof(token, nonce) + "\"}";
-    }
-
-    private static int countContaining(List<String> lines, String needle) {
-        int count = 0;
-        synchronized (lines) {
-            for (String line : lines) {
-                if (line.contains(needle)) count++;
-            }
-        }
-        return count;
     }
 
     private static byte[] sequential(int start, int count) {

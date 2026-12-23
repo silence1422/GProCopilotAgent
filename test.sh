@@ -22,7 +22,11 @@ javac --release 11 -d "$OUT" \
     "$AGENT/AgentSession.java" \
     "$AGENT/BacklightRampCurve.java" \
     "$AGENT/BacklightRampGate.java" \
+    "$AGENT/UnmuteRestore.java" \
+    "$AGENT/BootActionPolicy.java" \
     "$TEST/BacklightRampGateTest.java" \
+    "$TEST/UnmuteRestoreTest.java" \
+    "$TEST/BootActionPolicyTest.java" \
     "$AGENT/JniWriteWhitelist.java" \
     "$AGENT/SoundEffectSpec.java" \
     "$AGENT/UsbCSpec.java" \
@@ -60,6 +64,8 @@ java -cp "$OUT" com.silencelee.agent.SessionRegistryTest
 java -cp "$OUT" com.silencelee.agent.AgentSessionTest
 java -cp "$OUT" com.silencelee.agent.BacklightRampCurveTest
 java -cp "$OUT" com.silencelee.agent.BacklightRampGateTest
+java -cp "$OUT" com.silencelee.agent.UnmuteRestoreTest
+java -cp "$OUT" com.silencelee.agent.BootActionPolicyTest
 java -cp "$OUT" com.silencelee.agent.JniWriteWhitelistTest
 java -cp "$OUT" com.silencelee.agent.SoundEffectSpecTest
 java -cp "$OUT" com.silencelee.agent.UsbCSpecTest

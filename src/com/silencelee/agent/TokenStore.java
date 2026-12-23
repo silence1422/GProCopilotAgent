@@ -44,6 +44,12 @@ public final class TokenStore {
         loaded = true;
     }
 
+    /** 丢弃内存缓存；下一次读取从磁盘重新加载（配对写入新 Token 后调用）。 */
+    public synchronized void invalidateCache() {
+        cached = null;
+        loaded = false;
+    }
+
     public synchronized void clear() {
         if (file.exists()) file.delete();
         cached = null;
