@@ -4,3 +4,4 @@ build/
 *.p12
 *.jks
 *.keystore
+.codegraph/
