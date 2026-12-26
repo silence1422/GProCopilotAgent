@@ -337,6 +337,7 @@ public class AgentService extends Service {
                     if (hasSubscribers("volume")) {
                         int changedVolume = -1;
                         boolean changedMuted = false;
+                        int changedLastNonZero = -1;
                         boolean changed;
                         synchronized (volumeStateLock) {
                             int volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
@@ -349,10 +350,12 @@ public class AgentService extends Service {
                                 lastMuted = muted;
                                 changedVolume = volume;
                                 changedMuted = muted;
+                                changedLastNonZero = lastNonZeroVolume;
                             }
                         }
                         if (changed) {
-                            broadcastState("device", true, false, changedVolume, changedMuted);
+                            broadcastState("device", true, false,
+                                    changedVolume, changedMuted, changedLastNonZero);
                         }
                     }
                     Thread.sleep(200);
@@ -381,14 +384,22 @@ public class AgentService extends Service {
 
     /** 把当前状态推给所有已鉴权、且订阅了对应 key 的会话。 */
     private void broadcastState(String source, boolean includeVolume, boolean includeBacklight) {
-        int volume = includeVolume ? audio.getStreamVolume(AudioManager.STREAM_MUSIC) : -1;
-        boolean muted = includeVolume && audio.isStreamMute(AudioManager.STREAM_MUSIC);
-        broadcastState(source, includeVolume, includeBacklight, volume, muted);
+        int volume = -1;
+        boolean muted = false;
+        int lastNonZero = -1;
+        if (includeVolume) {
+            synchronized (volumeStateLock) {
+                volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+                muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                lastNonZero = lastNonZeroVolume;
+            }
+        }
+        broadcastState(source, includeVolume, includeBacklight, volume, muted, lastNonZero);
     }
 
     /** 使用调用方在锁内捕获的音量快照广播，网络 I/O 在锁外执行。 */
     private void broadcastState(String source, boolean includeVolume, boolean includeBacklight,
-                                int volume, boolean muted) {
+                                int volume, boolean muted, int lastNonZero) {
         int backlight = includeBacklight ? readBacklight() : -1;
         long seq = eventSeq.incrementAndGet();
         long ts = System.currentTimeMillis();
@@ -407,6 +418,10 @@ public class AgentService extends Service {
                 if (sendVolume) {
                     values.put("volume", volume);
                     values.put("muted", muted);
+                    int reportedLastNonZero = UnmuteRestore.reportedLastNonZero(lastNonZero);
+                    if (reportedLastNonZero > 0) {
+                        values.put("lastNonZeroVolume", reportedLastNonZero);
+                    }
                 }
                 if (sendBacklight) {
                     values.put("backlight", backlight);
@@ -427,8 +442,20 @@ public class AgentService extends Service {
         try {
             JSONObject values = new JSONObject();
             if (session.wants("volume")) {
-                values.put("volume", audio.getStreamVolume(AudioManager.STREAM_MUSIC));
-                values.put("muted", audio.isStreamMute(AudioManager.STREAM_MUSIC));
+                int volume;
+                boolean muted;
+                int lastNonZero;
+                synchronized (volumeStateLock) {
+                    volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+                    muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+                    lastNonZero = lastNonZeroVolume;
+                }
+                values.put("volume", volume);
+                values.put("muted", muted);
+                int reportedLastNonZero = UnmuteRestore.reportedLastNonZero(lastNonZero);
+                if (reportedLastNonZero > 0) {
+                    values.put("lastNonZeroVolume", reportedLastNonZero);
+                }
             }
             if (session.wants("backlight")) {
                 values.put("backlight", readBacklight());
@@ -499,6 +526,7 @@ public class AgentService extends Service {
             case "volume.set": {
                 int volumeSnapshot;
                 boolean mutedSnapshot;
+                int lastNonZeroSnapshot;
                 synchronized (volumeStateLock) {
                     if (req.optBoolean("unmute", false)) {
                         audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
@@ -511,14 +539,16 @@ public class AgentService extends Service {
                     lastMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
                     volumeSnapshot = lastVolume;
                     mutedSnapshot = lastMuted;
+                    lastNonZeroSnapshot = lastNonZeroVolume;
                 }
-                broadcastState("agent", true, false, volumeSnapshot, mutedSnapshot);
+                broadcastState("agent", true, false, volumeSnapshot, mutedSnapshot, lastNonZeroSnapshot);
                 return state(null);
             }
             case "volume.mute": {
                 boolean muted = req.getBoolean("muted");
                 int volumeSnapshot;
                 boolean mutedSnapshot;
+                int lastNonZeroSnapshot;
                 synchronized (volumeStateLock) {
                     if (muted) {
                         int currentVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
@@ -547,8 +577,9 @@ public class AgentService extends Service {
                             lastVolume, lastMuted, lastNonZeroVolume);
                     volumeSnapshot = lastVolume;
                     mutedSnapshot = lastMuted;
+                    lastNonZeroSnapshot = lastNonZeroVolume;
                 }
-                broadcastState("agent", true, false, volumeSnapshot, mutedSnapshot);
+                broadcastState("agent", true, false, volumeSnapshot, mutedSnapshot, lastNonZeroSnapshot);
                 return state(null);
             }
             case "backlight.set": {
@@ -908,12 +939,25 @@ public class AgentService extends Service {
     }
 
     private JSONObject state(JSONObject req) throws Exception {
+        int volume;
+        int max;
+        boolean muted;
+        int reportedLastNonZero;
+        synchronized (volumeStateLock) {
+            volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+            max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
+            reportedLastNonZero = UnmuteRestore.reportedLastNonZero(lastNonZeroVolume);
+        }
         JSONObject body = new JSONObject()
-                .put("volume", audio.getStreamVolume(AudioManager.STREAM_MUSIC))
-                .put("max", audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-                .put("muted", audio.isStreamMute(AudioManager.STREAM_MUSIC))
+                .put("volume", volume)
+                .put("max", max)
+                .put("muted", muted)
                 .put("backlight", Settings.Global.getInt(getContentResolver(), "picture_backlight", -1))
                 .put("xiaomi_backlight", Settings.Global.getInt(getContentResolver(), "xiaomi_picture_backlight", -1));
+        if (reportedLastNonZero > 0) {
+            body.put("lastNonZeroVolume", reportedLastNonZero);
+        }
         // 只有信号源刷新会请求桌面态：dumpsys 需要几百毫秒，不能让音量轮询也承担。
         if (req != null && req.optBoolean("desktop", false)) {
             body.put("desktopActive", desktopActive());

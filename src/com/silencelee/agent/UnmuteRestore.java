@@ -37,6 +37,11 @@ final class UnmuteRestore {
         return lastNonZeroVolume;
     }
 
+    /** state 响应与 state 事件对外输出策略：仅有效非零记忆才输出，否则返回 -1。 */
+    static int reportedLastNonZero(int lastNonZeroVolume) {
+        return lastNonZeroVolume > 0 ? lastNonZeroVolume : -1;
+    }
+
     static int awaitRestored(IntSupplier volumeReader,
                              BooleanSupplier mutedReader,
                              boolean expectNonZero,

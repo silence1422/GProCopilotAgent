@@ -106,6 +106,30 @@ public final class UnmuteRestoreTest {
         if (UnmuteRestore.afterExplicitVolumeSet(25, 25) != 25) throw new AssertionError("set 25 state");
         passed++;
 
+        // 7. state 响应/state 事件的 lastNonZeroVolume 输出策略：
+        // 非零音量会记录；静音期间保留；显式设 0 后清空（不再输出）。
+        int memory = UnmuteRestore.afterExplicitVolumeSet(24, 24);
+        if (memory != 24 || UnmuteRestore.reportedLastNonZero(memory) != 24) {
+            throw new AssertionError("nonzero state reports 24: memory=" + memory
+                    + " reported=" + UnmuteRestore.reportedLastNonZero(memory));
+        }
+        memory = UnmuteRestore.beforeMute(false, 24, memory);
+        memory = UnmuteRestore.onPolledVolume(0, true, memory);
+        if (memory != 24 || UnmuteRestore.reportedLastNonZero(memory) != 24) {
+            throw new AssertionError("muted state preserves 24: memory=" + memory
+                    + " reported=" + UnmuteRestore.reportedLastNonZero(memory));
+        }
+        memory = UnmuteRestore.afterExplicitVolumeSet(0, 0);
+        if (memory != -1 || UnmuteRestore.reportedLastNonZero(memory) != -1) {
+            throw new AssertionError("explicit 0 clears: memory=" + memory
+                    + " reported=" + UnmuteRestore.reportedLastNonZero(memory));
+        }
+        if (UnmuteRestore.reportedLastNonZero(-1) != -1
+                || UnmuteRestore.reportedLastNonZero(0) != -1) {
+            throw new AssertionError("unknown memory must not be reported");
+        }
+        passed++;
+
         System.out.println("UnmuteRestoreTest: " + passed + " passed, 0 failed");
     }
 }
