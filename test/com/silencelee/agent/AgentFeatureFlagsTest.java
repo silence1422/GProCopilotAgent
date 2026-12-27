@@ -25,10 +25,11 @@ public final class AgentFeatureFlagsTest {
             "systemSettings",
             "videoSignal",
             "frontSightRefresh",
+            "powerSleep",
     };
 
     public static void main(String[] args) {
-        check(AgentFeatureFlags.FLAGS.length == EXPECTED.length, "hello 能力位数量为 12");
+        check(AgentFeatureFlags.FLAGS.length == EXPECTED.length, "hello 能力位数量为 13");
         Set<String> actual = new HashSet<>(Arrays.asList(AgentFeatureFlags.FLAGS));
         Set<String> expected = new HashSet<>(Arrays.asList(EXPECTED));
         check(actual.size() == AgentFeatureFlags.FLAGS.length, "hello 能力位无重复");

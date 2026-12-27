@@ -13,6 +13,7 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Process;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 
@@ -78,6 +79,8 @@ public class AgentService extends Service {
     /** 桌面态探测结果缓存：dumpsys 需要几百毫秒，state 又不能太慢。 */
     private volatile boolean desktopActive;
     private volatile long desktopCheckedAt;
+    /** power.sleep 的 3 秒防重入冷却（STR 唤醒后进程存活，不能用持久布尔锁）。 */
+    private final PowerSleepSpec.Cooldown powerSleepCooldown = new PowerSleepSpec.Cooldown();
 
     private final Runnable backlightEventRunnable =
             () -> broadcastState("device", false, true);
@@ -819,6 +822,63 @@ public class AgentService extends Service {
                         .put("via", result.via)
                         .put("transact", result.transact)
                         .put("note", result.note);
+            }
+            case "power.sleep": {
+                Integer requireInputSource = null;
+                if (req.has("requireInputSource") && !req.isNull("requireInputSource")) {
+                    Object rawRequired = req.opt("requireInputSource");
+                    if (rawRequired == null || !(rawRequired instanceof Number)) {
+                        Log.i(TAG, "power.sleep skipped: invalid requireInputSource");
+                        return new JSONObject().put("ok", true).put("skipped", true);
+                    }
+                    requireInputSource = ((Number) rawRequired).intValue();
+                }
+                if (requireInputSource != null) {
+                    try {
+                        String currentSource = Settings.System.getString(
+                                getContentResolver(), PowerSleepSpec.KEY_CURRENT_SOURCE);
+                        String castState = Settings.Global.getString(
+                                getContentResolver(), PowerSleepSpec.KEY_CAST_STATE);
+                        if (PowerSleepSpec.decide(currentSource, castState, requireInputSource)
+                                != PowerSleepSpec.Decision.ALLOW) {
+                            Log.i(TAG, "power.sleep skipped: currentSource=" + currentSource
+                                    + " castState=" + castState
+                                    + " require=" + requireInputSource);
+                            return new JSONObject().put("ok", true).put("skipped", true);
+                        }
+                    } catch (Throwable e) {
+                        Log.w(TAG, "power.sleep skipped: settings read failed", e);
+                        return new JSONObject().put("ok", true).put("skipped", true);
+                    }
+                }
+                long nowElapsed = SystemClock.elapsedRealtime();
+                if (!powerSleepCooldown.tryAcquire(nowElapsed)) {
+                    Log.i(TAG, "power.sleep cooldown active");
+                    return new JSONObject().put("ok", true);
+                }
+                Log.i(TAG, "power.sleep scheduled requireInputSource=" + requireInputSource);
+                // 立即返回 ACK，避免会话侧等待；延迟后在独立 daemon 线程触发 STR。
+                Thread powerSleepThread = daemon(() -> {
+                    try {
+                        Thread.sleep(PowerSleepSpec.SLEEP_DELAY_MS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    }
+                    try {
+                        tvServiceExecutor.transactStrSleep();
+                    } catch (Throwable e) {
+                        Log.e(TAG, "power.sleep execution failed", e);
+                    }
+                }, "power-sleep");
+                try {
+                    powerSleepThread.start();
+                } catch (Throwable e) {
+                    powerSleepCooldown.reset();
+                    Log.e(TAG, "power.sleep thread start failed", e);
+                    return new JSONObject().put("ok", true).put("skipped", true);
+                }
+                return new JSONObject().put("ok", true);
             }
             case "source.switch": {
                 int input = req.getInt("input");

@@ -21,6 +21,7 @@ public final class AgentFeatureFlags {
             "systemSettings",
             "videoSignal",
             "frontSightRefresh",
+            "powerSleep",
     };
 
     private AgentFeatureFlags() {

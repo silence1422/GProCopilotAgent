@@ -2,6 +2,7 @@ package com.silencelee.agent;
 
 import android.os.IBinder;
 import android.os.Parcel;
+import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -30,6 +31,7 @@ public final class TvServiceExecutor {
     private static final String SERVICE_NAME = "TvService";
     private static final String DESCRIPTOR = "mitv.internal.ITvService";
     private static final int TRANSACTION_RUN_SYSTEM_COMMAND = 3;
+    private static final int TRANSACTION_STR_SLEEP = 5600;
     private static final long TIMEOUT_SECONDS = 4;
 
     public static final class Result {
@@ -103,6 +105,48 @@ public final class TvServiceExecutor {
             return new Result("none", false, -1, "", 0, "",
                     "binder failed: " + shortMessage(binderError)
                             + "; service failed: " + shortMessage(e));
+        }
+    }
+
+    /**
+     * 直接通过 Binder 调用 TvService 自定义事务 5600（深度待机 / STR）。
+     *
+     * 沿用实机验证过的路径：空 Parcel，不写 interface token，oneway 调用。
+     * 明确不经过 MtkDaemon 侧车，避免空闲退出与冷启动延迟落在合盖断网窗口内。
+     */
+    public boolean transactStrSleep() {
+        try {
+            Class<?> serviceManager = Class.forName("android.os.ServiceManager");
+            Method getService = serviceManager.getMethod("getService", String.class);
+            IBinder binder = (IBinder) getService.invoke(null, SERVICE_NAME);
+            if (binder == null) {
+                Log.e(TAG, "power.sleep: TvService binder not found");
+                return false;
+            }
+            Parcel data = null;
+            Parcel reply = null;
+            try {
+                data = Parcel.obtain();
+                reply = Parcel.obtain();
+                boolean transacted = binder.transact(TRANSACTION_STR_SLEEP, data, reply,
+                        IBinder.FLAG_ONEWAY);
+                if (!transacted) {
+                    Log.e(TAG, "power.sleep: TvService transact 5600 returned false");
+                } else {
+                    Log.i(TAG, "power.sleep: TvService transact 5600 dispatched");
+                }
+                return transacted;
+            } finally {
+                if (data != null) {
+                    data.recycle();
+                }
+                if (reply != null) {
+                    reply.recycle();
+                }
+            }
+        } catch (Throwable e) {
+            Log.e(TAG, "power.sleep: TvService transact 5600 failed", e);
+            return false;
         }
     }
 
