@@ -31,6 +31,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -89,6 +90,11 @@ public class AgentService extends Service {
     private boolean screenReceiverRegistered = false;
     private BroadcastReceiver screenReceiver;
     private final AtomicLong lastKeepAliveErrorLogMs = new AtomicLong(0L);
+
+    /** 只读 UDP 发现监听（与 TCP 同端口），用于已配对设备 IP 漂移定位。 */
+    private volatile DatagramSocket discoverySocket;
+    private volatile boolean discoveryRunning;
+    private Thread discoveryThread;
 
     /** 背光变化的 ContentObserver 和事件去抖都跑在这个线程上。 */
     private HandlerThread stateThread;
@@ -161,6 +167,7 @@ public class AgentService extends Service {
         createChannel();
         startForeground(1, buildNotification());
         initLanKeepAlive();
+        startLanDiscovery();
     }
 
     /** 配对成功后由 PairingReceiver 调用：踢掉所有旧连接，强制用新 Token 重认证。 */
@@ -215,6 +222,7 @@ public class AgentService extends Service {
             // 后台请求关闭侧车；未响应时由侧车空闲超时回收。
             daemon(mtkDaemon::shutdown, "mtk-daemon-shutdown").start();
         }
+        shutdownLanDiscovery();
         shutdownLanKeepAlive();
         tvServiceExecutor.shutdown();
         super.onDestroy();
@@ -374,7 +382,8 @@ public class AgentService extends Service {
         volumePollThread = new Thread(() -> {
             while (running) {
                 try {
-                    if (hasSubscribers("volume")) {
+                    if (StateSubscriptionSpec.shouldPoll(
+                            hasSubscribers("volume"), hasSubscribers("muted"))) {
                         int changedVolume = -1;
                         boolean changedMuted = false;
                         int changedLastNonZero = -1;
@@ -447,9 +456,12 @@ public class AgentService extends Service {
         }
         for (AgentSession session : sessions) {
             if (!session.isAuthenticated()) continue;
-            boolean sendVolume = includeVolume && session.wants("volume");
+            boolean sendVolume = StateSubscriptionSpec.shouldSendVolume(
+                    includeVolume, session.wants("volume"));
+            boolean sendMuted = StateSubscriptionSpec.shouldSendMuted(
+                    includeVolume, session.wants("volume"), session.wants("muted"));
             boolean sendBacklight = includeBacklight && session.wants("backlight");
-            if (!sendVolume && !sendBacklight) continue;
+            if (!sendVolume && !sendMuted && !sendBacklight) continue;
             try {
                 JSONObject values = new JSONObject();
                 if (sendVolume) {
@@ -459,6 +471,8 @@ public class AgentService extends Service {
                     if (reportedLastNonZero > 0) {
                         values.put("lastNonZeroVolume", reportedLastNonZero);
                     }
+                } else if (sendMuted) {
+                    values.put("muted", muted);
                 }
                 if (sendBacklight) {
                     values.put("backlight", backlight);
@@ -478,16 +492,25 @@ public class AgentService extends Service {
     private String stateEvent(AgentSession session, String source) {
         try {
             JSONObject values = new JSONObject();
-            if (session.wants("volume")) {
+            boolean wantsVolume = StateSubscriptionSpec.shouldSendVolume(
+                    true, session.wants("volume"));
+            boolean wantsMuted = StateSubscriptionSpec.shouldSendMuted(
+                    true, session.wants("volume"), session.wants("muted"));
+            if (wantsVolume || wantsMuted) {
                 VolumeSnapshot snapshot;
                 synchronized (volumeStateLock) {
                     snapshot = readVolumeSnapshotLocked();
                 }
-                values.put("volume", snapshot.volume);
+                if (wantsVolume) {
+                    values.put("volume", snapshot.volume);
+                }
                 values.put("muted", snapshot.muted);
-                int reportedLastNonZero = UnmuteRestore.reportedLastNonZero(snapshot.lastNonZero);
-                if (reportedLastNonZero > 0) {
-                    values.put("lastNonZeroVolume", reportedLastNonZero);
+                if (wantsVolume) {
+                    int reportedLastNonZero = UnmuteRestore.reportedLastNonZero(
+                            snapshot.lastNonZero);
+                    if (reportedLastNonZero > 0) {
+                        values.put("lastNonZeroVolume", reportedLastNonZero);
+                    }
                 }
             }
             if (session.wants("backlight")) {
@@ -546,6 +569,88 @@ public class AgentService extends Service {
         String snapshot = stateEvent(session, "snapshot");
         if (snapshot != null) session.sendEvent("state", snapshot);
         return new JSONObject().put("subscribed", new JSONArray(subs));
+    }
+
+    // MARK: - 只读 UDP 发现响应
+
+    private void startLanDiscovery() {
+        if (discoveryThread != null && discoveryThread.isAlive()) return;
+        discoveryRunning = true;
+        discoveryThread = daemon(() -> {
+            DatagramSocket socket = null;
+            try {
+                socket = new DatagramSocket(null);
+                socket.setReuseAddress(true);
+                socket.bind(new InetSocketAddress(PORT));
+                discoverySocket = socket;
+                Log.i(TAG, "lan discovery listening on udp:" + PORT);
+                byte[] buffer = new byte[LanDiscoverySpec.MAX_PACKET_BYTES + 1];
+                while (discoveryRunning) {
+                    DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+                    try {
+                        socket.receive(packet);
+                    } catch (Throwable t) {
+                        if (!discoveryRunning) break;
+                        continue;
+                    }
+                    if (packet.getLength() > LanDiscoverySpec.MAX_PACKET_BYTES) {
+                        continue;
+                    }
+                    String payload = new String(packet.getData(), packet.getOffset(),
+                            packet.getLength(), StandardCharsets.UTF_8);
+                    LanDiscoverySpec.Request request = LanDiscoverySpec.parseRequest(payload);
+                    if (request == null) continue;
+                    boolean paired = tokenStore != null && tokenStore.isPaired();
+                    String localDeviceId = null;
+                    try {
+                        if (paired && deviceIdentity != null) {
+                            localDeviceId = deviceIdentity.getOrCreate();
+                        }
+                    } catch (Throwable t) {
+                        continue;
+                    }
+                    if (!LanDiscoverySpec.shouldReply(paired, localDeviceId, request)) continue;
+                    try {
+                        byte[] response = LanDiscoverySpec.responseJson(
+                                localDeviceId, PORT).getBytes(StandardCharsets.UTF_8);
+                        socket.send(new DatagramPacket(response, response.length,
+                                packet.getSocketAddress()));
+                    } catch (Throwable t) {
+                        Log.d(TAG, "lan discovery reply failed: " + t.getClass().getSimpleName());
+                    }
+                }
+            } catch (Throwable t) {
+                if (discoveryRunning) {
+                    Log.w(TAG, "lan discovery failed: " + t.getClass().getSimpleName());
+                }
+            } finally {
+                if (socket != null) {
+                    try {
+                        socket.close();
+                    } catch (Throwable ignored) {
+                    }
+                }
+                if (discoverySocket == socket) discoverySocket = null;
+            }
+        }, "agent-lan-discovery");
+        discoveryThread.start();
+    }
+
+    private void shutdownLanDiscovery() {
+        discoveryRunning = false;
+        DatagramSocket socket = discoverySocket;
+        discoverySocket = null;
+        if (socket != null) {
+            try {
+                socket.close();
+            } catch (Throwable ignored) {
+            }
+        }
+        Thread thread = discoveryThread;
+        discoveryThread = null;
+        if (thread != null) {
+            thread.interrupt();
+        }
     }
 
     // MARK: - 亮屏空闲期定向反向 UDP 探测
@@ -899,10 +1004,12 @@ public class AgentService extends Service {
             }
             case "usbCSet": {
                 JSONObject request = new JSONObject().put("op", "usbCSet");
-                if (req.has("usbCType")) request.put("usbCType", req.getInt("usbCType"));
-                if (req.has("usbPowerSupply")) {
-                    request.put("usbPowerSupply", req.getInt("usbPowerSupply"));
-                }
+                boolean hasType = UsbCSpec.hasValue(
+                        req.has("usbCType"), req.isNull("usbCType"));
+                boolean hasPower = UsbCSpec.hasValue(
+                        req.has("usbPowerSupply"), req.isNull("usbPowerSupply"));
+                if (hasType) request.put("usbCType", req.getInt("usbCType"));
+                if (hasPower) request.put("usbPowerSupply", req.getInt("usbPowerSupply"));
                 JSONObject response = daemonRequest(request, MtkDaemonRequestSpec.USB_C_TIMEOUT_MS);
                 // HAL 与 Settings.System 镜像都由 sidecar 完成并回读校验。
                 response.remove("ok");
@@ -1295,6 +1402,12 @@ public class AgentService extends Service {
         if (!response.optBoolean("ok", false)) {
             String error = response.optString("error", "");
             throw new IllegalStateException(error.isEmpty() ? "device daemon failed" : error);
+        }
+        if (response.has("transact") && !response.optBoolean("transact", true)) {
+            String note = response.optString("note", "");
+            if (note.isEmpty()) note = response.optString("error", "");
+            throw new IllegalStateException(
+                    note.isEmpty() ? "device daemon did not transact" : note);
         }
         return response;
     }

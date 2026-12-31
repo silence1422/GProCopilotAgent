@@ -37,4 +37,19 @@ public final class UsbCSpec {
     public static String keyForPower() {
         return POWER_KEY;
     }
+
+    /**
+     * 单次 usbCSet 只允许携带 usbCType 或 usbPowerSupply 之一。
+     * 双字段同传曾静默丢弃 power，现改为显式拒绝，避免调用方误以为双写成功。
+     */
+    public static void requireSingleField(boolean hasType, boolean hasPower) {
+        if (hasType && hasPower) {
+            throw new IllegalArgumentException("usbCSet accepts only one field per request");
+        }
+    }
+
+    /** 字段存在且不为 JSON null 时才视为有效值。 */
+    public static boolean hasValue(boolean fieldPresent, boolean fieldNull) {
+        return fieldPresent && !fieldNull;
+    }
 }

@@ -25,12 +25,16 @@ javac --release 11 -d "$OUT" \
     "$AGENT/UnmuteRestore.java" \
     "$AGENT/BootActionPolicy.java" \
     "$AGENT/LanKeepAliveSpec.java" \
+    "$AGENT/LanDiscoverySpec.java" \
+    "$AGENT/StateSubscriptionSpec.java" \
     "$AGENT/DesktopProbeCacheSpec.java" \
     "$AGENT/MtkDaemonRequestSpec.java" \
     "$TEST/BacklightRampGateTest.java" \
     "$TEST/UnmuteRestoreTest.java" \
     "$TEST/BootActionPolicyTest.java" \
     "$TEST/LanKeepAliveSpecTest.java" \
+    "$TEST/LanDiscoverySpecTest.java" \
+    "$TEST/StateSubscriptionSpecTest.java" \
     "$TEST/DesktopProbeCacheSpecTest.java" \
     "$TEST/MtkDaemonRequestSpecTest.java" \
     "$AGENT/JniWriteWhitelist.java" \
@@ -77,6 +81,8 @@ java -cp "$OUT" com.silencelee.agent.BacklightRampGateTest
 java -cp "$OUT" com.silencelee.agent.UnmuteRestoreTest
 java -cp "$OUT" com.silencelee.agent.BootActionPolicyTest
 java -cp "$OUT" com.silencelee.agent.LanKeepAliveSpecTest
+java -cp "$OUT" com.silencelee.agent.LanDiscoverySpecTest
+java -cp "$OUT" com.silencelee.agent.StateSubscriptionSpecTest
 java -cp "$OUT" com.silencelee.agent.DesktopProbeCacheSpecTest
 java -cp "$OUT" com.silencelee.agent.MtkDaemonRequestSpecTest
 java -cp "$OUT" com.silencelee.agent.JniWriteWhitelistTest

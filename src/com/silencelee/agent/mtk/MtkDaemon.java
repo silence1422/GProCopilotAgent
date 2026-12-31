@@ -340,15 +340,20 @@ public final class MtkDaemon {
                 }
 
                 case "usbCSet": {
+                    boolean hasType = com.silencelee.agent.UsbCSpec.hasValue(
+                            request.has("usbCType"), request.isNull("usbCType"));
+                    boolean hasPower = com.silencelee.agent.UsbCSpec.hasValue(
+                            request.has("usbPowerSupply"), request.isNull("usbPowerSupply"));
+                    com.silencelee.agent.UsbCSpec.requireSingleField(hasType, hasPower);
                     String key;
                     int value;
-                    if (request.has("usbCType")) {
+                    if (hasType) {
                         key = com.silencelee.agent.UsbCSpec.keyForType();
                         value = request.getInt("usbCType");
                         if (!com.silencelee.agent.UsbCSpec.isValidType(value)) {
                             return error("invalid usbCType: " + value);
                         }
-                    } else if (request.has("usbPowerSupply")) {
+                    } else if (hasPower) {
                         key = com.silencelee.agent.UsbCSpec.keyForPower();
                         value = request.getInt("usbPowerSupply");
                         if (!com.silencelee.agent.UsbCSpec.isValidPower(value)) {

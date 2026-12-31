@@ -92,7 +92,12 @@ final class TvServiceJni {
     Result refreshPq(String mode) {
         TvServiceExecutor.Result result =
                 executor.exec(PQ_REFRESH_COMMAND, mode, 5);
-        return new Result(result.via, result.transact, result.output, result.note);
+        if (!result.transact) {
+            String note = result.note;
+            if (note == null || note.isEmpty()) note = "pq refresh did not transact";
+            throw new IllegalStateException(note);
+        }
+        return new Result(result.via, true, result.output, result.note);
     }
 
     Result batchGet(List<String> keys, String mode) {
@@ -126,8 +131,8 @@ final class TvServiceJni {
     }
 
     /**
-     * 一次 daemon 调用。传输失败返回 transact=false；daemon 主动报错时抛出异常，
-     * 由 V3 会话层转成 ok:false。
+     * 一次 daemon 调用。传输失败、daemon ok=false 或 transact=false 都抛异常，
+     * 由 V3 会话层转成 LAN 顶层 ok=false（note 作为错误文案）；raw 原样透传。
      */
     private Result call(JSONObject request) {
         return call(() -> sidecar.request(request, MtkDaemonRequestSpec.JNI_TIMEOUT_MS));
@@ -142,11 +147,17 @@ final class TvServiceJni {
             if (e.getMessage() != null && !e.getMessage().isEmpty()) {
                 message += ": " + e.getMessage();
             }
-            return new Result("daemon", false, "", message);
+            throw new IllegalStateException(message, e);
         }
         if (!response.optBoolean("ok", false)) {
             String error = response.optString("error", "jni failed");
             throw new IllegalStateException(error);
+        }
+        if (response.has("transact") && !response.optBoolean("transact", true)) {
+            String note = response.optString("note", "");
+            if (note.isEmpty()) note = response.optString("error", "");
+            throw new IllegalStateException(
+                    note.isEmpty() ? "jni did not transact" : note);
         }
         return new Result("daemon", true, response.optString("raw", ""), "");
     }

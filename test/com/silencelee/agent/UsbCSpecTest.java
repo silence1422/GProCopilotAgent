@@ -24,6 +24,21 @@ public final class UsbCSpecTest {
         check("current_usb_power_supply".equals(UsbCSpec.keyForPower()), "power settings key");
         check(UsbCSpec.HAL_SUCCESS == 1, "HAL success code");
 
+        check(UsbCSpec.hasValue(true, false), "字段存在且非 null 视为有效");
+        check(!UsbCSpec.hasValue(true, true), "字段为 JSON null 视为缺失");
+        check(!UsbCSpec.hasValue(false, false), "字段缺失视为缺失");
+        UsbCSpec.requireSingleField(false, false);
+        UsbCSpec.requireSingleField(true, false);
+        UsbCSpec.requireSingleField(false, true);
+        check(true, "单字段/空字段校验不抛错");
+        try {
+            UsbCSpec.requireSingleField(true, true);
+            check(false, "双字段同传应抛异常");
+        } catch (IllegalArgumentException e) {
+            check("usbCSet accepts only one field per request".equals(e.getMessage()),
+                    "双字段同传错误文案");
+        }
+
         if (failed > 0) {
             throw new AssertionError(failed + " test(s) failed, " + passed + " passed");
         }
