@@ -4,7 +4,11 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.database.ContentObserver;
 import android.media.AudioManager;
@@ -12,6 +16,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.os.Process;
 import android.os.SystemClock;
 import android.provider.Settings;
@@ -20,6 +25,9 @@ import android.util.Log;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -27,6 +35,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -63,6 +76,19 @@ public class AgentService extends Service {
     private TvServiceJni tvServiceJni;
     private com.silencelee.agent.mtk.MtkDaemonClient mtkDaemon;
     private AudioManager audio;
+
+    /** 亮屏空闲期反向 UDP 探测的持久化与调度状态。 */
+    private static final String KEEPALIVE_PREFS = "agent_lan_keepalive";
+    private static final String KEY_RECENT_CLIENT_IPS = "recent_client_ips";
+    private final Object keepAliveLock = new Object();
+    private SharedPreferences keepAlivePrefs;
+    private List<String> recentClientIps = new ArrayList<>();
+    private ScheduledExecutorService keepAliveExecutor;
+    private ScheduledFuture<?> keepAliveFuture;
+    private volatile boolean screenOn = true;
+    private boolean screenReceiverRegistered = false;
+    private BroadcastReceiver screenReceiver;
+    private final AtomicLong lastKeepAliveErrorLogMs = new AtomicLong(0L);
 
     /** 背光变化的 ContentObserver 和事件去抖都跑在这个线程上。 */
     private HandlerThread stateThread;
@@ -134,6 +160,7 @@ public class AgentService extends Service {
         instance = this;
         createChannel();
         startForeground(1, buildNotification());
+        initLanKeepAlive();
     }
 
     /** 配对成功后由 PairingReceiver 调用：踢掉所有旧连接，强制用新 Token 重认证。 */
@@ -188,6 +215,7 @@ public class AgentService extends Service {
             // 后台请求关闭侧车；未响应时由侧车空闲超时回收。
             daemon(mtkDaemon::shutdown, "mtk-daemon-shutdown").start();
         }
+        shutdownLanKeepAlive();
         tvServiceExecutor.shutdown();
         super.onDestroy();
     }
@@ -233,11 +261,13 @@ public class AgentService extends Service {
                     }
                     socket.setTcpNoDelay(true);
                     activeConnections.incrementAndGet();
+                    updateKeepAliveSchedule();
                     try {
                         LineTransport transport = new SocketLineTransport(socket);
                         AgentSession session = new AgentSession(
                                 transport, tokenStore, deviceIdentity,
-                                buildCaps(), this::execute, sessionRegistry);
+                                buildCaps(), this::execute, sessionRegistry,
+                                this::onClientAuthenticated);
                         sessions.add(session);
                         new Thread(() -> {
                             try {
@@ -245,10 +275,12 @@ public class AgentService extends Service {
                             } finally {
                                 sessions.remove(session);
                                 activeConnections.decrementAndGet();
+                                updateKeepAliveSchedule();
                             }
                         }, "agent-session").start();
                     } catch (Exception e) {
                         activeConnections.decrementAndGet();
+                        updateKeepAliveSchedule();
                         try { socket.close(); } catch (Exception ignored) { }
                     }
                 }
@@ -514,6 +546,188 @@ public class AgentService extends Service {
         String snapshot = stateEvent(session, "snapshot");
         if (snapshot != null) session.sendEvent("state", snapshot);
         return new JSONObject().put("subscribed", new JSONArray(subs));
+    }
+
+    // MARK: - 亮屏空闲期定向反向 UDP 探测
+
+    private void initLanKeepAlive() {
+        keepAlivePrefs = getSharedPreferences(KEEPALIVE_PREFS, MODE_PRIVATE);
+        synchronized (keepAliveLock) {
+            recentClientIps = LanKeepAliveSpec.parseStored(
+                    keepAlivePrefs.getString(KEY_RECENT_CLIENT_IPS, ""));
+        }
+        keepAliveExecutor = Executors.newSingleThreadScheduledExecutor(new ThreadFactory() {
+            @Override
+            public Thread newThread(Runnable runnable) {
+                Thread thread = new Thread(runnable, "agent-lan-keepalive");
+                thread.setDaemon(true);
+                return thread;
+            }
+        });
+        // 先注册广播再读取初始屏幕状态，避免两者之间发生的熄屏事件被遗漏。
+        registerScreenReceiver();
+        PowerManager power = getSystemService(PowerManager.class);
+        screenOn = power == null || power.isInteractive();
+        updateKeepAliveSchedule();
+    }
+
+    private void registerScreenReceiver() {
+        if (screenReceiverRegistered) return;
+        screenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String action = intent == null ? null : intent.getAction();
+                if (Intent.ACTION_SCREEN_ON.equals(action)) {
+                    handleScreenInteractiveChanged(true, true);
+                } else if (Intent.ACTION_SCREEN_OFF.equals(action)) {
+                    handleScreenInteractiveChanged(false, false);
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(screenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(screenReceiver, filter);
+            }
+            screenReceiverRegistered = true;
+        } catch (Throwable t) {
+            screenReceiverRegistered = false;
+            screenReceiver = null;
+            Log.w(TAG, "register screen receiver failed: " + t.getClass().getSimpleName());
+        }
+    }
+
+    private void handleScreenInteractiveChanged(boolean nowOn, boolean sendImmediately) {
+        boolean sendNow;
+        synchronized (keepAliveLock) {
+            screenOn = nowOn;
+            if (!nowOn) {
+                cancelKeepAliveFutureLocked();
+                sendNow = false;
+            } else {
+                sendNow = sendImmediately && canProbeLocked();
+            }
+        }
+        if (nowOn) {
+            updateKeepAliveSchedule();
+            if (sendNow) submitProbeRound();
+        }
+    }
+
+    private void updateKeepAliveSchedule() {
+        synchronized (keepAliveLock) {
+            if (!canProbeLocked()) {
+                cancelKeepAliveFutureLocked();
+                return;
+            }
+            if (keepAliveExecutor == null || keepAliveExecutor.isShutdown()) return;
+            if (keepAliveFuture != null && !keepAliveFuture.isCancelled() && !keepAliveFuture.isDone()) {
+                return;
+            }
+            try {
+                keepAliveFuture = keepAliveExecutor.scheduleWithFixedDelay(
+                        this::runProbeRoundIfEligible,
+                        LanKeepAliveSpec.PROBE_INTERVAL_MS,
+                        LanKeepAliveSpec.PROBE_INTERVAL_MS,
+                        TimeUnit.MILLISECONDS);
+            } catch (Throwable t) {
+                keepAliveFuture = null;
+            }
+        }
+    }
+
+    private void cancelKeepAliveFutureLocked() {
+        if (keepAliveFuture != null) {
+            keepAliveFuture.cancel(false);
+            keepAliveFuture = null;
+        }
+    }
+
+    /** 调用方必须持有 keepAliveLock。 */
+    private boolean canProbeLocked() {
+        return LanKeepAliveSpec.shouldProbe(
+                screenOn, activeConnections.get(), recentClientIps.size());
+    }
+
+    private void submitProbeRound() {
+        ScheduledExecutorService executor;
+        synchronized (keepAliveLock) {
+            executor = keepAliveExecutor;
+        }
+        if (executor == null || executor.isShutdown()) return;
+        try {
+            executor.execute(this::runProbeRoundIfEligible);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void runProbeRoundIfEligible() {
+        List<String> targets;
+        synchronized (keepAliveLock) {
+            if (!canProbeLocked()) {
+                return;
+            }
+            targets = new ArrayList<>(recentClientIps);
+        }
+        for (String ip : targets) {
+            if (!screenOn || activeConnections.get() != 0) {
+                return;
+            }
+            sendKeepAliveProbe(ip);
+        }
+    }
+
+    private void sendKeepAliveProbe(String ip) {
+        try (DatagramSocket socket = new DatagramSocket()) {
+            byte[] payload = new byte[]{1};
+            socket.send(new DatagramPacket(payload, payload.length,
+                    InetAddress.getByName(ip), LanKeepAliveSpec.PROBE_PORT));
+        } catch (Throwable t) {
+            long now = SystemClock.elapsedRealtime();
+            long last = lastKeepAliveErrorLogMs.get();
+            if (now - last >= LanKeepAliveSpec.ERROR_LOG_MIN_INTERVAL_MS
+                    && lastKeepAliveErrorLogMs.compareAndSet(last, now)) {
+                Log.d(TAG, "lan keepalive probe failed ip=" + ip
+                        + " err=" + t.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private void onClientAuthenticated(String remoteAddress) {
+        String ip = LanKeepAliveSpec.normalizeIpv4(remoteAddress);
+        if (ip == null) return;
+        synchronized (keepAliveLock) {
+            recentClientIps = LanKeepAliveSpec.recordRecentClient(recentClientIps, ip);
+            if (keepAlivePrefs != null) {
+                keepAlivePrefs.edit()
+                        .putString(KEY_RECENT_CLIENT_IPS, LanKeepAliveSpec.encode(recentClientIps))
+                        .apply();
+            }
+        }
+    }
+
+    private void shutdownLanKeepAlive() {
+        if (screenReceiverRegistered && screenReceiver != null) {
+            try {
+                unregisterReceiver(screenReceiver);
+            } catch (Throwable ignored) {
+            }
+        }
+        screenReceiverRegistered = false;
+        screenReceiver = null;
+        ScheduledExecutorService executor;
+        synchronized (keepAliveLock) {
+            cancelKeepAliveFutureLocked();
+            executor = keepAliveExecutor;
+            keepAliveExecutor = null;
+        }
+        if (executor != null) {
+            executor.shutdownNow();
+        }
     }
 
     /** 返回命令业务体，异常由 {@link AgentSession} 转成错误响应。 */

@@ -24,12 +24,18 @@ public final class AgentSession {
         String execute(String cmd, String paramsJson, AgentSession session) throws Exception;
     }
 
+    /** 鉴权成功回调；remoteAddress 可能为 null，由监听方自行过滤。 */
+    public interface AuthListener {
+        void onAuthenticated(String remoteAddress);
+    }
+
     private final LineTransport transport;
     private final TokenStore tokenStore;
     private final DeviceIdentity identity;
     private final String capsJson;
     private final Handler handler;
     private final SessionRegistry registry;
+    private final AuthListener authListener;
     private final Set<String> subscriptions = ConcurrentHashMap.newKeySet();
     private final Object writeLock = new Object();
 
@@ -42,12 +48,23 @@ public final class AgentSession {
                         String capsJson,
                         Handler handler,
                         SessionRegistry registry) {
+        this(transport, tokenStore, identity, capsJson, handler, registry, null);
+    }
+
+    public AgentSession(LineTransport transport,
+                        TokenStore tokenStore,
+                        DeviceIdentity identity,
+                        String capsJson,
+                        Handler handler,
+                        SessionRegistry registry,
+                        AuthListener authListener) {
         this.transport = transport;
         this.tokenStore = tokenStore;
         this.identity = identity;
         this.capsJson = capsJson;
         this.handler = handler;
         this.registry = registry;
+        this.authListener = authListener;
     }
 
     public void run() {
@@ -107,6 +124,13 @@ public final class AgentSession {
         }
         registry.recordAuthSuccess(remote);
         sendRaw("{\"t\":\"auth\",\"ok\":true}");
+        if (authListener != null) {
+            try {
+                authListener.onAuthenticated(remote);
+            } catch (RuntimeException ignored) {
+                // 记录客户端地址失败不影响已认证会话。
+            }
+        }
         return true;
     }
 
