@@ -24,9 +24,13 @@ javac --release 11 -d "$OUT" \
     "$AGENT/BacklightRampGate.java" \
     "$AGENT/UnmuteRestore.java" \
     "$AGENT/BootActionPolicy.java" \
+    "$AGENT/DesktopProbeCacheSpec.java" \
+    "$AGENT/MtkDaemonRequestSpec.java" \
     "$TEST/BacklightRampGateTest.java" \
     "$TEST/UnmuteRestoreTest.java" \
     "$TEST/BootActionPolicyTest.java" \
+    "$TEST/DesktopProbeCacheSpecTest.java" \
+    "$TEST/MtkDaemonRequestSpecTest.java" \
     "$AGENT/JniWriteWhitelist.java" \
     "$AGENT/SoundEffectSpec.java" \
     "$AGENT/UsbCSpec.java" \
@@ -43,6 +47,7 @@ javac --release 11 -d "$OUT" \
     "$AGENT/mtk/MtkDaemonArgs.java" \
     "$AGENT/mtk/HostApkWatch.java" \
     "$AGENT/mtk/ColorfulLedSpec.java" \
+    "$AGENT/mtk/SourceSwitchSpec.java" \
     "$TEST/mtk/ColorfulLedSpecTest.java" \
     "$TEST/mtk/HostApkWatchTest.java" \
     "$AGENT/mtk/ProcNetTcp.java" \
@@ -56,7 +61,8 @@ javac --release 11 -d "$OUT" \
     "$TEST/BacklightRampCurveTest.java" \
     "$TEST/JniWriteWhitelistTest.java" \
     "$TEST/mtk/MtkDaemonArgsTest.java" \
-    "$TEST/mtk/ProcNetTcpTest.java"
+    "$TEST/mtk/ProcNetTcpTest.java" \
+    "$TEST/mtk/SourceSwitchSpecTest.java"
 
 java -cp "$OUT" com.silencelee.agent.AgentAuthTest
 java -cp "$OUT" com.silencelee.agent.JsonFieldsTest
@@ -68,6 +74,8 @@ java -cp "$OUT" com.silencelee.agent.BacklightRampCurveTest
 java -cp "$OUT" com.silencelee.agent.BacklightRampGateTest
 java -cp "$OUT" com.silencelee.agent.UnmuteRestoreTest
 java -cp "$OUT" com.silencelee.agent.BootActionPolicyTest
+java -cp "$OUT" com.silencelee.agent.DesktopProbeCacheSpecTest
+java -cp "$OUT" com.silencelee.agent.MtkDaemonRequestSpecTest
 java -cp "$OUT" com.silencelee.agent.JniWriteWhitelistTest
 java -cp "$OUT" com.silencelee.agent.SoundEffectSpecTest
 java -cp "$OUT" com.silencelee.agent.UsbCSpecTest
@@ -79,3 +87,4 @@ java -cp "$OUT" com.silencelee.agent.mtk.MtkDaemonArgsTest
 java -cp "$OUT" com.silencelee.agent.mtk.HostApkWatchTest
 java -cp "$OUT" com.silencelee.agent.mtk.ProcNetTcpTest
 java -cp "$OUT" com.silencelee.agent.mtk.ColorfulLedSpecTest
+java -cp "$OUT" com.silencelee.agent.mtk.SourceSwitchSpecTest

@@ -120,16 +120,7 @@ public final class MtkDaemon {
                     handler.setDaemon(true);
                     handler.start();
                 } catch (SocketTimeoutException timeout) {
-                    if (HostApkWatch.isHostApkMissing(hostApkPath)) {
-                        Log.i(TAG, "host apk removed (" + hostApkPath + "), exiting");
-                        stop(server);
-                        return;
-                    }
-                    if (System.currentTimeMillis() - lastActivity.get() > idleMs) {
-                        Log.i(TAG, "idle timeout, exiting");
-                        stop(server);
-                        return;
-                    }
+                    if (shouldExit(server, idleMs)) return;
                 } catch (Throwable t) {
                     if (running) Log.w(TAG, "accept failed: " + t);
                 }
@@ -145,16 +136,7 @@ public final class MtkDaemon {
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (HostApkWatch.isHostApkMissing(hostApkPath)) {
-                    Log.i(TAG, "host apk removed (" + hostApkPath + "), exiting");
-                    stop(server);
-                    return;
-                }
-                if (System.currentTimeMillis() - lastActivity.get() > idleMs) {
-                    Log.i(TAG, "idle timeout, exiting");
-                    stop(server);
-                    return;
-                }
+                if (shouldExit(server, idleMs)) return;
             }
         }, "mtk-watchdog");
         watchdog.setDaemon(true);
@@ -182,6 +164,21 @@ public final class MtkDaemon {
             server.close();
         } catch (Throwable ignored) {
         }
+    }
+
+    /** 宿主 APK 消失或空闲超时后退出侧车，返回 true 表示已触发停止。 */
+    private boolean shouldExit(ServerSocket server, long idleMs) {
+        if (HostApkWatch.isHostApkMissing(hostApkPath)) {
+            Log.i(TAG, "host apk removed (" + hostApkPath + "), exiting");
+            stop(server);
+            return true;
+        }
+        if (System.currentTimeMillis() - lastActivity.get() > idleMs) {
+            Log.i(TAG, "idle timeout, exiting");
+            stop(server);
+            return true;
+        }
+        return false;
     }
 
     private void handle(Socket socket) {
@@ -372,6 +369,16 @@ public final class MtkDaemon {
                     response.put("ok", true);
                     response.put("top", top);
                     response.put("desktopActive", top.contains("com.mitv.tvhome"));
+                    return response;
+                }
+
+                case "sourceSwitch": {
+                    int input = request.getInt("input");
+                    SourceSwitchSpec.validateInput(input);
+                    SourceSwitchBridge.start(input);
+                    response.put("ok", true);
+                    response.put("input", input);
+                    response.put("started", true);
                     return response;
                 }
 

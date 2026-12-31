@@ -1,7 +1,5 @@
 package com.silencelee.agent;
 
-import com.silencelee.agent.mtk.MtkDaemonClient;
-
 import org.json.JSONObject;
 
 import java.util.List;
@@ -11,14 +9,19 @@ import java.util.concurrent.Callable;
  * Agent 侧的 JNI 读写门面。
  *
  * 通过常驻 MtkDaemon 执行 JNI 请求，返回 via / transact / raw / note。
+ * 侧车调用统一委托给 AgentService 注入的 {@link SidecarInvoker}（与
+ * daemonRequest 共用同一入口与超时口径）；pq.refresh 仍走 TvServiceExecutor。
  *
  * 读写 key、数值和 update 都由 {@link JniWriteWhitelist} 校验；daemon 侧会
  * 用同一份白名单再校验一次，客户端不能传任意命令。
  */
 final class TvServiceJni {
     private static final int MAX_BATCH_KEYS = 64;
-    /** daemon 正常在 20ms 内返回；留足冷启动/重拉余量。 */
-    private static final long REQUEST_TIMEOUT_MS = 5_000;
+
+    /** 统一侧车调用入口：由 AgentService 注入，指向 MtkDaemonClient.request。 */
+    interface SidecarInvoker {
+        JSONObject request(JSONObject request, long timeoutMs) throws Exception;
+    }
     /** 固定广播，不接受客户端参数；用于 JNI 写入后的 PQ 刷新。 */
     private static final String PQ_REFRESH_COMMAND =
             "sh -c eval${IFS}am${IFS}broadcast${IFS}-a${IFS}"
@@ -26,7 +29,7 @@ final class TvServiceJni {
                     + "--ei${IFS}picmode${IFS}7";
 
     private final TvServiceExecutor executor;
-    private final MtkDaemonClient client;
+    private final SidecarInvoker sidecar;
 
     static final class Result {
         final String via;
@@ -42,9 +45,9 @@ final class TvServiceJni {
         }
     }
 
-    TvServiceJni(TvServiceExecutor executor, MtkDaemonClient client) {
+    TvServiceJni(TvServiceExecutor executor, SidecarInvoker sidecar) {
         this.executor = executor;
-        this.client = client;
+        this.sidecar = sidecar;
     }
 
     Result get(String key, String mode) {
@@ -82,12 +85,6 @@ final class TvServiceJni {
         return call(request);
     }
 
-    Result setColorfulLed(String mode, int illumination, int colorTemp, int colorValue) {
-        com.silencelee.agent.mtk.ColorfulLedSpec.resolve(
-                mode, illumination, colorTemp, colorValue);
-        return call(() -> client.setColorfulLed(mode, illumination, colorTemp, colorValue));
-    }
-
     /**
      * JNI 写入后刷新 PQ。命令是固定字面量，不经过客户端参数；仍走 TvService 的
      * system uid 执行 `am broadcast`，避免占用 daemon 的串行 MTK 线程。
@@ -96,10 +93,6 @@ final class TvServiceJni {
         TvServiceExecutor.Result result =
                 executor.exec(PQ_REFRESH_COMMAND, mode, 5);
         return new Result(result.via, result.transact, result.output, result.note);
-    }
-
-    Result videoInfo() {
-        return call(request("videoInfo"));
     }
 
     Result batchGet(List<String> keys, String mode) {
@@ -137,7 +130,7 @@ final class TvServiceJni {
      * 由 V3 会话层转成 ok:false。
      */
     private Result call(JSONObject request) {
-        return call(() -> client.request(request, REQUEST_TIMEOUT_MS));
+        return call(() -> sidecar.request(request, MtkDaemonRequestSpec.JNI_TIMEOUT_MS));
     }
 
     private Result call(Callable<JSONObject> request) {

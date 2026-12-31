@@ -73,14 +73,6 @@ public final class MtkDaemonClient {
         }
     }
 
-    public JSONObject setColorfulLed(String mode, int illumination,
-                                     int colorTemp, int colorValue) throws Exception {
-        ColorfulLedSpec.resolve(mode, illumination, colorTemp, colorValue);
-        return request(new JSONObject().put("op", "colorfulLed")
-                .put("mode", mode).put("illumination", illumination)
-                .put("colorTemp", colorTemp).put("colorValue", colorValue), 5_000);
-    }
-
     public void shutdown() {
         synchronized (lock) {
             if (socket == null) return;

@@ -29,6 +29,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 
 /**
@@ -76,9 +77,12 @@ public class AgentService extends Service {
     private volatile boolean lastMuted;
     private volatile boolean backlightRampActive;
     private volatile long lastAgentBacklightWriteAt;
-    /** 桌面态探测结果缓存：dumpsys 需要几百毫秒，state 又不能太慢。 */
-    private volatile boolean desktopActive;
-    private volatile long desktopCheckedAt;
+    /**
+     * 桌面态探测缓存快照：dumpsys 需要几百毫秒，state 又不能太慢。
+     * 每次成功/失败/失效都整体替换快照，读取方一次拿到一致三元组。
+     */
+    private final AtomicReference<DesktopCache> desktopCache =
+            new AtomicReference<>(DesktopCache.EMPTY);
     /** power.sleep 的 3 秒防重入冷却（STR 唤醒后进程存活，不能用持久布尔锁）。 */
     private final PowerSleepSpec.Cooldown powerSleepCooldown = new PowerSleepSpec.Cooldown();
 
@@ -118,7 +122,8 @@ public class AgentService extends Service {
         mtkDaemon = new com.silencelee.agent.mtk.MtkDaemonClient(
                 tvServiceExecutor, PORT + 2, getApplicationInfo().sourceDir,
                 Process.myUid(), build);
-        tvServiceJni = new TvServiceJni(tvServiceExecutor, mtkDaemon);
+        tvServiceJni = new TvServiceJni(tvServiceExecutor,
+                (request, timeoutMs) -> mtkDaemonRequest(request, timeoutMs));
         currentBacklight = readBacklight();
         lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
         if (lastVolume > 0) lastNonZeroVolume = lastVolume;
@@ -387,17 +392,14 @@ public class AgentService extends Service {
 
     /** 把当前状态推给所有已鉴权、且订阅了对应 key 的会话。 */
     private void broadcastState(String source, boolean includeVolume, boolean includeBacklight) {
-        int volume = -1;
-        boolean muted = false;
-        int lastNonZero = -1;
+        VolumeSnapshot snapshot = VolumeSnapshot.EMPTY;
         if (includeVolume) {
             synchronized (volumeStateLock) {
-                volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
-                lastNonZero = lastNonZeroVolume;
+                snapshot = readVolumeSnapshotLocked();
             }
         }
-        broadcastState(source, includeVolume, includeBacklight, volume, muted, lastNonZero);
+        broadcastState(source, includeVolume, includeBacklight,
+                snapshot.volume, snapshot.muted, snapshot.lastNonZero);
     }
 
     /** 使用调用方在锁内捕获的音量快照广播，网络 I/O 在锁外执行。 */
@@ -445,17 +447,13 @@ public class AgentService extends Service {
         try {
             JSONObject values = new JSONObject();
             if (session.wants("volume")) {
-                int volume;
-                boolean muted;
-                int lastNonZero;
+                VolumeSnapshot snapshot;
                 synchronized (volumeStateLock) {
-                    volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-                    muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
-                    lastNonZero = lastNonZeroVolume;
+                    snapshot = readVolumeSnapshotLocked();
                 }
-                values.put("volume", volume);
-                values.put("muted", muted);
-                int reportedLastNonZero = UnmuteRestore.reportedLastNonZero(lastNonZero);
+                values.put("volume", snapshot.volume);
+                values.put("muted", snapshot.muted);
+                int reportedLastNonZero = UnmuteRestore.reportedLastNonZero(snapshot.lastNonZero);
                 if (reportedLastNonZero > 0) {
                     values.put("lastNonZeroVolume", reportedLastNonZero);
                 }
@@ -527,9 +525,7 @@ public class AgentService extends Service {
             case "state":
                 return state(req);
             case "volume.set": {
-                int volumeSnapshot;
-                boolean mutedSnapshot;
-                int lastNonZeroSnapshot;
+                VolumeSnapshot snapshot;
                 synchronized (volumeStateLock) {
                     if (req.optBoolean("unmute", false)) {
                         audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
@@ -540,18 +536,15 @@ public class AgentService extends Service {
                     lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
                     lastNonZeroVolume = UnmuteRestore.afterExplicitVolumeSet(value, lastVolume);
                     lastMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
-                    volumeSnapshot = lastVolume;
-                    mutedSnapshot = lastMuted;
-                    lastNonZeroSnapshot = lastNonZeroVolume;
+                    snapshot = readVolumeSnapshotLocked();
                 }
-                broadcastState("agent", true, false, volumeSnapshot, mutedSnapshot, lastNonZeroSnapshot);
+                broadcastState("agent", true, false,
+                        snapshot.volume, snapshot.muted, snapshot.lastNonZero);
                 return state(null);
             }
             case "volume.mute": {
                 boolean muted = req.getBoolean("muted");
-                int volumeSnapshot;
-                boolean mutedSnapshot;
-                int lastNonZeroSnapshot;
+                VolumeSnapshot snapshot;
                 synchronized (volumeStateLock) {
                     if (muted) {
                         int currentVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
@@ -578,11 +571,10 @@ public class AgentService extends Service {
                     lastMuted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
                     lastNonZeroVolume = UnmuteRestore.onPolledVolume(
                             lastVolume, lastMuted, lastNonZeroVolume);
-                    volumeSnapshot = lastVolume;
-                    mutedSnapshot = lastMuted;
-                    lastNonZeroSnapshot = lastNonZeroVolume;
+                    snapshot = readVolumeSnapshotLocked();
                 }
-                broadcastState("agent", true, false, volumeSnapshot, mutedSnapshot, lastNonZeroSnapshot);
+                broadcastState("agent", true, false,
+                        snapshot.volume, snapshot.muted, snapshot.lastNonZero);
                 return state(null);
             }
             case "backlight.set": {
@@ -640,7 +632,8 @@ public class AgentService extends Service {
             }
             case "soundEffectGet": {
                 JSONObject response = daemonRequest(
-                        new JSONObject().put("op", "soundEffectGet"), 6_000);
+                        new JSONObject().put("op", "soundEffectGet"),
+                        MtkDaemonRequestSpec.SOUND_GET_TIMEOUT_MS);
                 response.remove("ok");
                 response.put("outputDevice", Settings.Global.getInt(
                         getContentResolver(), SoundEffectSpec.OUTPUT_DEVICE_SETTING, 0));
@@ -653,7 +646,7 @@ public class AgentService extends Service {
                         "eqLevels", "outputDevice", "resetCustom"}) {
                     if (req.has(key)) request.put(key, req.get(key));
                 }
-                JSONObject response = daemonRequest(request, 8_000);
+                JSONObject response = daemonRequest(request, MtkDaemonRequestSpec.SOUND_SET_TIMEOUT_MS);
                 JSONObject state = response.optJSONObject("state");
                 if (state == null) {
                     throw new IllegalStateException("sound effect state missing");
@@ -696,7 +689,7 @@ public class AgentService extends Service {
                 if (req.has("usbPowerSupply")) {
                     request.put("usbPowerSupply", req.getInt("usbPowerSupply"));
                 }
-                JSONObject response = daemonRequest(request, 10_000);
+                JSONObject response = daemonRequest(request, MtkDaemonRequestSpec.USB_C_TIMEOUT_MS);
                 // HAL 与 Settings.System 镜像都由 sidecar 完成并回读校验。
                 response.remove("ok");
                 return response;
@@ -762,14 +755,19 @@ public class AgentService extends Service {
                 int colorValue = Math.max(0, Math.min(4, req.optInt("colorValue", 0)));
                 com.silencelee.agent.mtk.ColorfulLedSpec.resolve(
                         mode, illumination, colorTemp, colorValue);
-                TvServiceJni.Result result = tvServiceJni.setColorfulLed(
-                        mode, illumination, colorTemp, colorValue);
+                JSONObject response = daemonRequest(new JSONObject()
+                        .put("op", "colorfulLed")
+                        .put("mode", mode)
+                        .put("illumination", illumination)
+                        .put("colorTemp", colorTemp)
+                        .put("colorValue", colorValue),
+                        MtkDaemonRequestSpec.LIGHT_TIMEOUT_MS);
                 return new JSONObject()
                         .put("mode", mode)
-                        .put("raw", result.raw)
-                        .put("via", result.via)
-                        .put("transact", result.transact)
-                        .put("note", result.note);
+                        .put("raw", response.optString("raw", ""))
+                        .put("via", "daemon")
+                        .put("transact", true)
+                        .put("note", "");
             }
             case "pq.refresh": {
                 String mode = req.optString("mode", "binder");
@@ -788,13 +786,15 @@ public class AgentService extends Service {
                 return new JSONObject().put("ok", true);
             }
             case "video.info": {
-                TvServiceJni.Result result = tvServiceJni.videoInfo();
+                JSONObject response = daemonRequest(
+                        new JSONObject().put("op", "videoInfo"),
+                        MtkDaemonRequestSpec.VIDEO_INFO_TIMEOUT_MS);
                 VideoSignalSpec.Signal signal = VideoSignalSpec.parse(
-                        result.transact, result.raw, result.note);
+                        true, response.optString("raw", ""), "");
                 return new JSONObject()
                         .put("hdrType", signal.hdrType)
                         .put("isHDR", signal.isHDR)
-                        .put("via", result.via);
+                        .put("via", "daemon");
             }
             case "jni.batchGet": {
                 JSONArray array = req.getJSONArray("keys");
@@ -882,17 +882,16 @@ public class AgentService extends Service {
             }
             case "source.switch": {
                 int input = req.getInt("input");
-                if (input != 23 && input != 24 && input != 29 && input != 30) {
-                    throw new IllegalArgumentException("unsupported input: " + input);
-                }
-                Intent intent = new Intent("com.xiaomi.mitv.tvplayer.EXTSRC_PLAY");
-                intent.setClassName("com.xiaomi.mitv.tvplayer",
-                        "com.xiaomi.mitv.tvplayer.ExternalSourceActivity");
-                intent.putExtra("input", input);
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                        | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-                // 后台启动 Activity 可能被系统拦截，Mac 端会回读校验。
-                startActivity(intent);
+                com.silencelee.agent.mtk.SourceSwitchSpec.validateInput(input);
+                // 下沉到 system uid 的 MtkDaemon，由 sidecar 反射 ActivityManager 拉起 tvplayer；
+                // 超时覆盖 daemon 冷启动 + 执行预算。
+                daemonRequest(new JSONObject()
+                        .put("op", com.silencelee.agent.mtk.SourceSwitchSpec.OP)
+                        .put("input", input),
+                        MtkDaemonRequestSpec.SOURCE_SWITCH_TIMEOUT_MS);
+                // 切源成功后立即失效桌面态缓存，下一次 state(desktop:true) 重新探测。
+                // 原子递增代际并清空命中信息，在途旧探测无法回写新代际。
+                desktopCache.updateAndGet(prev -> new DesktopCache(prev.gen + 1, 0L, null));
                 return new JSONObject().put("input", input).put("started", true);
             }
             default:
@@ -910,6 +909,38 @@ public class AgentService extends Service {
             value = currentBacklight >= 1 && currentBacklight <= 100 ? currentBacklight : 50;
         }
         return value;
+    }
+
+    /** 副背光键与主键保持同一回读口径：缺失/越界时回退到主键有效值。 */
+    private int readMirrorBacklight() {
+        int value = Settings.Global.getInt(getContentResolver(), "xiaomi_picture_backlight", -1);
+        if (value < 1 || value > 100) {
+            value = readBacklight();
+        }
+        return value;
+    }
+
+    /** 音频三字段不可变快照；调用方必须先持有 volumeStateLock。 */
+    private static final class VolumeSnapshot {
+        static final VolumeSnapshot EMPTY = new VolumeSnapshot(-1, false, -1);
+
+        final int volume;
+        final boolean muted;
+        final int lastNonZero;
+
+        VolumeSnapshot(int volume, boolean muted, int lastNonZero) {
+            this.volume = volume;
+            this.muted = muted;
+            this.lastNonZero = lastNonZero;
+        }
+    }
+
+    /** 在 volumeStateLock 内读取音量/静音/静音前音量快照。 */
+    private VolumeSnapshot readVolumeSnapshotLocked() {
+        return new VolumeSnapshot(
+                audio.getStreamVolume(AudioManager.STREAM_MUSIC),
+                audio.isStreamMute(AudioManager.STREAM_MUSIC),
+                lastNonZeroVolume);
     }
 
     private void putPrimaryBacklight(int value) {
@@ -999,28 +1030,33 @@ public class AgentService extends Service {
     }
 
     private JSONObject state(JSONObject req) throws Exception {
-        int volume;
+        VolumeSnapshot snapshot;
         int max;
-        boolean muted;
-        int reportedLastNonZero;
         synchronized (volumeStateLock) {
-            volume = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+            snapshot = readVolumeSnapshotLocked();
             max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
-            muted = audio.isStreamMute(AudioManager.STREAM_MUSIC);
-            reportedLastNonZero = UnmuteRestore.reportedLastNonZero(lastNonZeroVolume);
         }
+        int reportedLastNonZero = UnmuteRestore.reportedLastNonZero(snapshot.lastNonZero);
         JSONObject body = new JSONObject()
-                .put("volume", volume)
+                .put("volume", snapshot.volume)
                 .put("max", max)
-                .put("muted", muted)
-                .put("backlight", Settings.Global.getInt(getContentResolver(), "picture_backlight", -1))
-                .put("xiaomi_backlight", Settings.Global.getInt(getContentResolver(), "xiaomi_picture_backlight", -1));
+                .put("muted", snapshot.muted)
+                .put("backlight", readBacklight())
+                .put("xiaomi_backlight", readMirrorBacklight());
         if (reportedLastNonZero > 0) {
             body.put("lastNonZeroVolume", reportedLastNonZero);
         }
         // 只有信号源刷新会请求桌面态：dumpsys 需要几百毫秒，不能让音量轮询也承担。
         if (req != null && req.optBoolean("desktop", false)) {
-            body.put("desktopActive", desktopActive());
+            boolean freshDesktop = DesktopProbeCacheSpec.shouldForceRefresh(
+                    true, req.optBoolean("freshDesktop", false));
+            DesktopProbe probe = probeDesktop(freshDesktop);
+            if (probe.value != null) {
+                body.put("desktopActive", probe.value);
+            }
+            if (probe.error != null) {
+                body.put("desktopError", probe.error);
+            }
         }
         return body;
     }
@@ -1035,8 +1071,13 @@ public class AgentService extends Service {
         throw new IllegalArgumentException("bad settings namespace: " + namespace);
     }
 
+    /** 所有 Agent → MtkDaemon 请求的唯一底层出口。 */
+    private JSONObject mtkDaemonRequest(JSONObject request, long timeoutMs) throws Exception {
+        return mtkDaemon.request(request, timeoutMs);
+    }
+
     private JSONObject daemonRequest(JSONObject request, long timeoutMs) throws Exception {
-        JSONObject response = mtkDaemon.request(request, timeoutMs);
+        JSONObject response = mtkDaemonRequest(request, timeoutMs);
         if (!response.optBoolean("ok", false)) {
             String error = response.optString("error", "");
             throw new IllegalStateException(error.isEmpty() ? "device daemon failed" : error);
@@ -1044,19 +1085,100 @@ public class AgentService extends Service {
         return response;
     }
 
-    private boolean desktopActive() {
-        long now = System.currentTimeMillis();
-        if (now - desktopCheckedAt < 2_000) return desktopActive;
-        try {
-            JSONObject response = mtkDaemon.request(
-                    new JSONObject().put("op", "desktopActive"), 4_000);
-            if (response.optBoolean("ok", false)) {
-                desktopActive = response.optBoolean("desktopActive", false);
-            }
-        } catch (Throwable ignored) {
-        } finally {
-            desktopCheckedAt = now;
+    /** 桌面态探测结果：value 为 null 表示探测失败（区别于明确的「非桌面」）。 */
+    private static final class DesktopProbe {
+        final Boolean value;
+        final String error;
+
+        private DesktopProbe(Boolean value, String error) {
+            this.value = value;
+            this.error = error;
         }
-        return desktopActive;
+
+        static DesktopProbe ok(boolean value) {
+            return new DesktopProbe(value, null);
+        }
+
+        static DesktopProbe failed(String error) {
+            return new DesktopProbe(null, clipDesktopError(error));
+        }
+    }
+
+    private static String clipDesktopError(String error) {
+        if (error == null) return "desktop probe failed";
+        String trimmed = error.trim();
+        if (trimmed.isEmpty()) return "desktop probe failed";
+        return trimmed.length() <= 200 ? trimmed : trimmed.substring(0, 200);
+    }
+
+    /** 桌面态不可变缓存快照；probe 为 null 表示尚未探测/已失效。 */
+    private static final class DesktopCache {
+        static final DesktopCache EMPTY = new DesktopCache(0L, 0L, null);
+
+        final long gen;
+        final long checkedAt;
+        final DesktopProbe probe;
+
+        DesktopCache(long gen, long checkedAt, DesktopProbe probe) {
+            this.gen = gen;
+            this.checkedAt = checkedAt;
+            this.probe = probe;
+        }
+    }
+
+    /**
+     * 探测顶层 Activity 是否桌面（带 2 秒缓存，成功与失败都缓存）。
+     *
+     * 失败时返回 value=null + error，不再静默回退到陈旧布尔值，Mac 端据此区分
+     * 「明确非桌面」与「探测失败」。切源成功会递增代际号，在途旧探测不得回写缓存。
+     */
+    private DesktopProbe probeDesktop(boolean forceRefresh) {
+        long now = System.currentTimeMillis();
+        DesktopCache snapshot = desktopCache.get();
+        if (DesktopProbeCacheSpec.shouldUseCache(snapshot.checkedAt,
+                snapshot.probe != null, now, forceRefresh)) {
+            return snapshot.probe;
+        }
+        long gen = snapshot.gen;
+        try {
+            JSONObject response = mtkDaemonRequest(
+                    new JSONObject().put("op", "desktopActive"),
+                    MtkDaemonRequestSpec.DESKTOP_PROBE_TIMEOUT_MS);
+            if (!response.optBoolean("ok", false)) {
+                String error = response.optString("error", "");
+                if (error.isEmpty()) error = "desktop probe failed";
+                Log.w(TAG, "desktopActive probe failed: " + error);
+                return failedDesktopProbe(error, gen);
+            }
+            boolean value = response.optBoolean("desktopActive", false);
+            DesktopProbe probe = DesktopProbe.ok(value);
+            publishDesktopProbe(gen, probe);
+            return probe;
+        } catch (Throwable t) {
+            String error = t.getClass().getSimpleName();
+            if (t.getMessage() != null && !t.getMessage().isEmpty()) {
+                error += ": " + t.getMessage();
+            }
+            Log.w(TAG, "desktopActive probe failed: " + error);
+            return failedDesktopProbe(error, gen);
+        }
+    }
+
+    /** 失败也记入 2 秒负缓存，避免 daemon 异常时每次 state(desktop:true) 反复触发数秒重连。 */
+    private DesktopProbe failedDesktopProbe(String error, long gen) {
+        DesktopProbe probe = DesktopProbe.failed(error);
+        // 用失败写入时刻计时，避免探测本身耗时 ≥2s 时负缓存写入即过期。
+        publishDesktopProbe(gen, probe);
+        return probe;
+    }
+
+    /** 仅当缓存代际仍等于探测开始时捕获的代际时才整体写回。 */
+    private void publishDesktopProbe(long gen, DesktopProbe probe) {
+        while (true) {
+            DesktopCache current = desktopCache.get();
+            if (current.gen != gen) return;
+            DesktopCache updated = new DesktopCache(gen, System.currentTimeMillis(), probe);
+            if (desktopCache.compareAndSet(current, updated)) return;
+        }
     }
 }
